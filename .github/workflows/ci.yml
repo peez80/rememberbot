@@ -3,11 +3,40 @@ name: CI/CD Pipeline
 on:
   push:
     branches:
-      - main
+      - '**'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  build-test-push:
+  build-and-test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and load test Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: test
+          load: true
+          tags: peez/rememberbot:test
+
+      - name: Run Tests in Docker Container
+        run: |
+          docker run --rm peez/rememberbot:test pytest /app/tests
+
+  publish:
+    name: Publish Docker Image
+    needs: build-and-test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -39,18 +68,6 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=${{ steps.vars.outputs.sha_short }}-${{ steps.timestamp.outputs.timestamp }}
 
-      - name: Build and load test Docker image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          target: test
-          load: true
-          tags: peez/rememberbot:test
-
-      - name: Run Tests in Docker Container
-        run: |
-          docker run --rm peez/rememberbot:test pytest /app/tests
-
       - name: Push Docker image
         uses: docker/build-push-action@v7
         with:
@@ -64,14 +81,14 @@ jobs:
         run: |
           USERNAME="${{ secrets.DOCKERHUB_USERNAME }}"
           TAGS="${{ steps.meta.outputs.tags }}"
-          
+
           if [ -n "$USERNAME" ]; then
             SPLIT_USER="${USERNAME:0:1}<span>${USERNAME:1}</span>"
             MODIFIED_TAGS="${TAGS//$USERNAME/$SPLIT_USER}"
           else
             MODIFIED_TAGS="$TAGS"
           fi
-          
+
           echo "### 🐳 Generated Docker Image Tags" >> $GITHUB_STEP_SUMMARY
           echo "<ul>" >> $GITHUB_STEP_SUMMARY
           for tag in $MODIFIED_TAGS; do

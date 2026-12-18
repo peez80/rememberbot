@@ -1,6 +1,6 @@
 # RememberBot - Persistent Agentic AI Chat
 
-[![Build Status](https://img.shields.io/github/actions/workflow/status/peez80/rememberbot/main.yml?branch=main)](https://github.com/peez80/rememberbot/actions)
+[![Build Status](https://img.shields.io/github/actions/workflow/status/peez80/rememberbot/ci.yml?branch=main)](https://github.com/peez80/rememberbot/actions)
 [![Docker Pulls](https://img.shields.io/docker/pulls/peez/rememberbot)](https://hub.docker.com/r/peez/rememberbot)
 
 A modern, web-based AI agentic chat with persistent Memory. The application uses the `antigravity-cli` (`agy`) as an AI backend to intelligently parse user input (both text and images) into structured data.
@@ -166,12 +166,65 @@ Docker Compose automatically loads variables from `.env`.
 
 ## CI/CD Pipeline
 
-The project uses GitHub Actions for continuous integration and deployment with a multi-stage Docker setup:
+The project uses GitHub Actions (`.github/workflows/ci.yml`) for continuous integration and deployment with a multi-stage Docker setup:
 - **Multi-Stage Builds**: The `Dockerfile` separates the lean `production` stage (runtime dependencies only) from the `test` stage (Playwright, browser binaries, pytest).
-- **Automated Testing & Builds**: On every push, the pipeline builds the `test` image, runs the full automated test suite, and then builds and pushes only the lightweight `production` image.
-- **Docker Hub**: Successful builds are automatically published to Docker Hub under [`peez/rememberbot`](https://hub.docker.com/r/peez/rememberbot).
+- **Feature Branches (`Build & Test`)**: Every push to any branch triggers the `Build & Test` job, which builds the `test` image and runs the full automated test suite (`pytest /app/tests`) without logging into or pushing to Docker Hub. Superseded in-progress runs on the same feature branch are automatically cancelled.
+- **`main` Branch (`Publish Docker Image`)**: After `Build & Test` passes on `main`, the `Publish Docker Image` job builds only the lightweight `production` image and publishes it to Docker Hub under [`peez/rememberbot`](https://hub.docker.com/r/peez/rememberbot). In-progress runs on `main` are never cancelled.
 - **Versioning Strategy**: Docker images are automatically tagged based on the short Git commit SHA and a timestamp (e.g., `peez/rememberbot:<sha>-<timestamp>`). Builds from the default branch also receive the `latest` tag.
-- **Manual Triggers**: Workflows can also be triggered manually (`workflow_dispatch`) from the GitHub Actions interface.
+- **Manual Triggers**: Workflows can also be triggered manually (`workflow_dispatch`) from the GitHub Actions interface; Docker Hub publishing only executes when triggered on `main`.
+
+### Protecting `main` (GitHub Repository Ruleset)
+
+To ensure feature branches can only be merged into `main` after `Build & Test` succeeds, configure a GitHub Repository Ruleset on `main` (push `.github/workflows/ci.yml` and let `Build & Test` run at least once first so GitHub registers the status check):
+
+**Via GitHub UI:**
+1. Open **Settings → Rules → Rulesets → New ruleset → New branch ruleset**.
+2. Set **Ruleset Name** to `Protect main`, **Enforcement status** to **Active**, and **Target branches** to **Default branch** (`main`).
+3. Enable **Require a pull request before merging** (set **Required approvals** to `0` for a solo workflow).
+4. Enable **Require status checks to pass**, add `Build & Test`, and enable **Require branches to be up to date before merging**.
+5. Click **Create**.
+
+**Alternative via `gh` CLI:**
+```bash
+gh api --method POST /repos/peez80/rememberbot/rulesets --input - <<'EOF'
+{
+  "name": "Protect main",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "include": ["refs/heads/main"],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews_on_push": false,
+        "require_code_owner_review": false,
+        "require_last_push_approval": false,
+        "required_review_thread_resolution": false
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": true,
+        "do_not_enforce_on_create": false,
+        "required_status_checks": [
+          {
+            "context": "Build & Test",
+            "integration_id": 15368
+          }
+        ]
+      }
+    }
+  ]
+}
+EOF
+```
 
 ## Testing
 
