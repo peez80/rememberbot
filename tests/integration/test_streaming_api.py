@@ -86,13 +86,13 @@ async def test_stream_chat_generator_unregisters_session_on_prepare_error():
     assert supervisor.is_session_active(username, session_id) is True
 
     with patch.object(chat_service, "_prepare_chat_turn", side_effect=RuntimeError("Prepare failed")):
-        with pytest.raises(RuntimeError, match="Prepare failed"):
-            gen = chat_service.stream_chat_generator(
-                username=username,
-                session_id=session_id,
-                message="Hallo"
-            )
-            await gen.__anext__()
+        gen = chat_service.stream_chat_generator(
+            username=username,
+            session_id=session_id,
+            message="Hallo"
+        )
+        first_event = await gen.__anext__()
+        assert "event: error" in first_event
 
     assert supervisor.is_session_active(username, session_id) is False
 

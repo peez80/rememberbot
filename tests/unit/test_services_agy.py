@@ -316,3 +316,228 @@ def test_agy_client_facade_alias():
     assert AgyClient is AGYService
     assert agy_client is not None
 
+
+def _make_stream_proc(stdout_lines, stderr_bytes=b"", returncode=0, pid=4242):
+    proc = MagicMock()
+    proc.returncode = returncode
+    proc.pid = pid
+    lines = list(stdout_lines)
+
+    async def _readline():
+        if lines:
+            return lines.pop(0)
+        return b""
+
+    proc.stdout.readline = _readline
+    proc.stderr.read = AsyncMock(return_value=stderr_bytes)
+    proc.wait = AsyncMock(return_value=returncode)
+    return proc
+
+
+@pytest.mark.asyncio
+async def test_stream_message_logs_sanitized_cmd_and_metadata_at_info(agy_service, caplog):
+    import logging
+    secret_prompt = "SUPER_SECRET_USER_PROMPT_98765"
+    proc = _make_stream_proc(
+        [
+            b'{"event":"step_update","step_update":{"text_delta":"Hello"}}\n',
+            b'{"event":"result","result":{"response":"Hello"}}\n',
+        ],
+        returncode=0,
+        pid=7777,
+    )
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        with caplog.at_level(logging.INFO, logger="app.services.agy_service"):
+            events = [
+                ev
+                async for ev in agy_service.stream_message(
+                    [],
+                    secret_prompt,
+                    conversation_id="conv_abc",
+                    model="gemini-3.8-flash",
+                    thinking_effort="medium",
+                )
+            ]
+
+    assert any(ev.get("type") == "done" and ev.get("reply") == "Hello" for ev in events)
+    assert secret_prompt not in caplog.text
+    assert "model=gemini-3.8-flash" in caplog.text
+    assert "conv=conv_abc" in caplog.text
+    assert "prompt_len=" in caplog.text
+    assert "7777" in caplog.text
+    assert "deltas=1" in caplog.text
+    assert "reply_len=5" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stream_message_drains_stderr_and_logs_warning_on_exit_zero(agy_service, caplog):
+    import logging
+    proc = _make_stream_proc(
+        [
+            b'{"event":"step_update","step_update":{"text_delta":"OK"}}\n',
+            b'{"event":"result","result":{"response":"OK"}}\n',
+        ],
+        stderr_bytes=b"deprecation notice from agy",
+        returncode=0,
+    )
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        with caplog.at_level(logging.WARNING, logger="app.services.agy_service"):
+            events = [ev async for ev in agy_service.stream_message([], "hello")]
+
+    assert any(ev.get("type") == "done" and ev.get("reply") == "OK" for ev in events)
+    assert any(
+        r.levelno == logging.WARNING and "deprecation notice from agy" in r.message
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_message_empty_reply_exit_zero_emits_error_and_logs(agy_service, caplog):
+    import logging
+    proc = _make_stream_proc(
+        [b'{"event":"telemetry","data":{"ok":true}}\n'],
+        stderr_bytes=b"auth expired",
+        returncode=0,
+    )
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        with caplog.at_level(logging.ERROR, logger="app.services.agy_service"):
+            events = [ev async for ev in agy_service.stream_message([], "hello")]
+
+    assert not any(ev.get("type") == "done" for ev in events)
+    error_events = [ev for ev in events if ev.get("type") == "error"]
+    assert len(error_events) == 1
+    assert any(
+        r.levelno >= logging.ERROR and "telemetry" in r.message and "auth expired" in r.message
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_message_json_error_event_emits_error_and_logs(agy_service, caplog):
+    import logging
+    proc = _make_stream_proc(
+        [b'{"event":"error","error":{"message":"Quota exceeded"}}\n'],
+        returncode=0,
+    )
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        with caplog.at_level(logging.ERROR, logger="app.services.agy_service"):
+            events = [ev async for ev in agy_service.stream_message([], "hello")]
+
+    assert not any(ev.get("type") == "done" for ev in events)
+    error_events = [ev for ev in events if ev.get("type") == "error"]
+    assert len(error_events) == 1
+    assert "Quota exceeded" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stream_message_nonzero_exit_after_partial_deltas_emits_error(agy_service, caplog):
+    import logging
+    proc = _make_stream_proc(
+        [b'{"event":"step_update","step_update":{"text_delta":"Partial"}}\n'],
+        stderr_bytes=b"segfault in worker",
+        returncode=1,
+    )
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        with caplog.at_level(logging.ERROR, logger="app.services.agy_service"):
+            events = [ev async for ev in agy_service.stream_message([], "hello")]
+
+    assert any(ev.get("type") == "delta" and ev.get("text") == "Partial" for ev in events)
+    assert not any(ev.get("type") == "done" for ev in events)
+    assert events[-1].get("type") == "error"
+    assert "segfault in worker" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stream_message_non_json_stdout_logged_at_warning(agy_service, caplog):
+    import logging
+    proc = _make_stream_proc(
+        [b"Fatal CLI panic on stdout\n"],
+        returncode=1,
+    )
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        with caplog.at_level(logging.WARNING, logger="app.services.agy_service"):
+            events = [ev async for ev in agy_service.stream_message([], "hello")]
+
+    assert events[-1].get("type") == "error"
+    assert any(
+        r.levelno >= logging.WARNING and "Fatal CLI panic on stdout" in r.message
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_process_message_empty_stdout_logs_warning(agy_service, tmp_path, caplog):
+    import logging
+    mock_process = AsyncMock()
+    mock_process.communicate = AsyncMock(return_value=(b"", b""))
+    mock_process.returncode = 0
+    mock_process.pid = 5555
+
+    with patch("asyncio.create_subprocess_exec", return_value=mock_process):
+        with caplog.at_level(logging.WARNING, logger="app.services.agy_service"):
+            res = await agy_service.process_message([], "hello", cwd=str(tmp_path))
+
+    assert res["reply"] == ""
+    assert any(
+        r.levelno == logging.WARNING and "empty" in r.message.lower()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_drain_stderr_bounds_memory_on_stream_reader():
+    import asyncio
+    from app.services.agy_service import _drain_stderr
+
+    reader = asyncio.StreamReader()
+    payload = b"x" * (100 * 1024)  # 100 KB > 64 KB cap
+    reader.feed_data(payload)
+    reader.feed_eof()
+
+    captured = await _drain_stderr(reader)
+    assert len(captured) <= 65536
+    assert reader.at_eof()
+
+
+@pytest.mark.asyncio
+async def test_agy_icon_and_catalog_log_enriched_metadata(agy_service, tmp_path, caplog):
+    import logging
+    from app.core.config import MODEL_CATALOG
+
+    # 1. get_model_catalog logs sanitized command, PID, duration, and exit-0 stderr warning
+    cat_proc = AsyncMock()
+    cat_proc.communicate = AsyncMock(return_value=(b"  test-custom-model-medium  Custom Flash\n", b"catalog warning"))
+    cat_proc.returncode = 0
+    cat_proc.pid = 8181
+
+    with patch.dict(MODEL_CATALOG, dict(MODEL_CATALOG), clear=True):
+        with patch("asyncio.create_subprocess_exec", return_value=cat_proc):
+            with caplog.at_level(logging.INFO, logger="app.services.agy_service"):
+                await agy_service.get_model_catalog(force_refresh=True)
+
+    assert "8181" in caplog.text
+    assert "catalog warning" in caplog.text
+
+    # 2. generate_chat_icon logs PID, prompt_len, and exit-0 stderr warning
+    caplog.clear()
+    icon_proc = AsyncMock()
+    icon_proc.communicate = AsyncMock(return_value=(b"<svg><rect/></svg>", b"icon stderr note"))
+    icon_proc.returncode = 0
+    icon_proc.pid = 9292
+
+    with patch("asyncio.create_subprocess_exec", return_value=icon_proc):
+        with caplog.at_level(logging.INFO, logger="app.services.agy_service"):
+            await agy_service.generate_chat_icon("Icon Test", str(tmp_path / "icon.svg"))
+
+    assert "9292" in caplog.text
+    assert "prompt_len=" in caplog.text
+    assert "icon stderr note" in caplog.text
+
+
+

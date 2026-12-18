@@ -445,3 +445,125 @@ def test_http_exception_handler_500_logs_error(caplog):
     assert "HTTP 503 on GET /api/test-http-503" in caplog.text
 
 
+def test_request_id_middleware_sets_header_and_sanitizes_input():
+    test_client = TestClient(app)
+
+    # 1. Auto-generated 8-char hex ID
+    res1 = test_client.get("/api/auth/status")
+    req_id1 = res1.headers.get("X-Request-ID", "")
+    assert re.match(r"^[0-9a-f]{8}$", req_id1), f"Unexpected X-Request-ID: {req_id1!r}"
+
+    # 2. Valid incoming X-Request-ID echoed back
+    res2 = test_client.get("/api/auth/status", headers={"X-Request-ID": "custom-req_123"})
+    assert res2.headers.get("X-Request-ID") == "custom-req_123"
+
+    # 3. Malformed/adversarial X-Request-ID ignored and replaced
+    res3 = test_client.get("/api/auth/status", headers={"X-Request-ID": "bad id with spaces!"})
+    req_id3 = res3.headers.get("X-Request-ID", "")
+    assert re.match(r"^[0-9a-f]{8}$", req_id3), f"Expected sanitized fallback ID, got: {req_id3!r}"
+
+
+def test_http_5xx_exception_handler_logs_traceback(caplog):
+    from fastapi import HTTPException
+    test_client = TestClient(app, raise_server_exceptions=False)
+
+    @app.get("/api/test-http-502-tb")
+    async def throw_502():
+        raise HTTPException(status_code=502, detail="Upstream Down")
+
+    with caplog.at_level(logging.ERROR, logger="app.main"):
+        res = test_client.get("/api/test-http-502-tb", headers={"X-Request-ID": "tb_req_1"})
+
+    assert res.status_code == 502
+    assert res.headers.get("X-Request-ID") == "tb_req_1"
+    err_records = [r for r in caplog.records if "HTTP 502 on GET /api/test-http-502-tb" in r.message]
+    assert len(err_records) >= 1
+    assert err_records[-1].exc_info is not None
+
+
+def test_auth_and_session_context_populated_in_logs(caplog):
+    from app.logging_config import get_request_id, username_var, session_id_var, ContextFilter
+    from app.services.auth_service import auth_service
+
+    token = auth_service.create_session("alice")
+    test_client = TestClient(app)
+    test_client.cookies.set("session_token", token)
+
+    # Attach ContextFilter to caplog handler so records get correlation fields
+    ctx_filter = ContextFilter()
+    caplog.handler.addFilter(ctx_filter)
+    try:
+        with caplog.at_level(logging.WARNING, logger="app.routers.sessions"):
+            res = test_client.get(
+                "/api/sessions/nonexistent_sess_42/status",
+                headers={"X-Request-ID": "ctx_req_9"},
+            )
+        assert res.status_code == 404
+        matching = [r for r in caplog.records if "nonexistent_sess_42" in r.message]
+        assert len(matching) >= 1
+        rec = matching[-1]
+        assert getattr(rec, "request_id", "") == "ctx_req_9"
+        assert getattr(rec, "username", "") == "alice"
+        assert getattr(rec, "session_id", "") == "nonexistent_sess_42"
+    finally:
+        caplog.handler.removeFilter(ctx_filter)
+        auth_service.active_sessions.pop(token, None)
+
+    # Verify context does not leak after request completes
+    assert get_request_id() == ""
+    assert username_var.get() == ""
+    assert session_id_var.get() == ""
+
+
+def test_access_log_suppressed_at_info_and_enabled_at_debug(monkeypatch):
+    monkeypatch.delenv("ACCESS_LOG_LEVEL", raising=False)
+    monkeypatch.setenv("LOG_LEVEL", "INFO")
+    setup_logging()
+    assert logging.getLogger("uvicorn.access").level == logging.WARNING
+
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    setup_logging()
+    assert logging.getLogger("uvicorn.access").level == logging.INFO
+
+
+def test_access_log_level_env_override(monkeypatch):
+    monkeypatch.setenv("LOG_LEVEL", "INFO")
+    monkeypatch.setenv("ACCESS_LOG_LEVEL", "INFO")
+    setup_logging()
+    assert logging.getLogger("uvicorn.access").level == logging.INFO
+
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
+    monkeypatch.setenv("ACCESS_LOG_LEVEL", "ERROR")
+    setup_logging()
+    assert logging.getLogger("uvicorn.access").level == logging.ERROR
+
+
+def test_unhandled_500_preserves_request_id_header_and_log_context(caplog):
+    from app.logging_config import ContextFilter
+    test_client = TestClient(app, raise_server_exceptions=False)
+
+    @app.get("/api/test-unhandled-500-ctx")
+    async def crash_500_ctx():
+        raise RuntimeError("Boom unhandled 500")
+
+    ctx_filter = ContextFilter()
+    caplog.handler.addFilter(ctx_filter)
+    try:
+        with caplog.at_level(logging.ERROR, logger="app.main"):
+            res = test_client.get(
+                "/api/test-unhandled-500-ctx",
+                headers={"X-Request-ID": "crash500_id"},
+            )
+    finally:
+        caplog.handler.removeFilter(ctx_filter)
+
+    assert res.status_code == 500
+    assert res.headers.get("X-Request-ID") == "crash500_id"
+    err_records = [r for r in caplog.records if "Boom unhandled 500" in r.message]
+    assert len(err_records) >= 1
+    assert getattr(err_records[-1], "request_id", "") == "crash500_id"
+
+
+
+
+

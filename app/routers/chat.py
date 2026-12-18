@@ -7,6 +7,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Request, Response, UploadFile, File, Form, HTTPException, Depends
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from app.logging_config import set_log_context
 from app.core.config import MAX_UPLOADS_PER_MESSAGE, is_safe_session_id
 from app.core.tasks import supervisor
 from app.services.auth_service import get_current_user
@@ -33,6 +34,7 @@ async def chat_endpoint(
     if not is_safe_session_id(session_id):
         logger.warning(f"Invalid session_id in chat request: '{session_id}' by user '{username}'")
         raise HTTPException(status_code=400, detail="Ungültige Sitzungs-ID")
+    set_log_context(session_id=session_id)
 
     if message_id and not is_safe_session_id(message_id):
         logger.warning(f"Invalid message_id in chat request: '{message_id}' by user '{username}'")
@@ -148,6 +150,7 @@ async def delete_queued_message_endpoint(
     if not is_safe_session_id(session_id) or not is_safe_session_id(message_id):
         logger.warning(f"Invalid session_id or message_id in queue delete request: sess='{session_id}', msg='{message_id}' (user '{username}')")
         raise HTTPException(status_code=400, detail="Ungültige Parameter")
+    set_log_context(session_id=session_id)
 
     exists = await session_service.check_session_exists(username, session_id)
     if not exists:
