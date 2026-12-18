@@ -17,7 +17,9 @@ services:
     environment:
       - DATA_DIR=${DATA_DIR:-/app/data}
       - USER_BACKEND=${USER_BACKEND:-json}
-      - LOG_LEVEL=${LOG_LEVEL:-DEBUG}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - LOG_FORMAT=${LOG_FORMAT:-text}
+      - ACCESS_LOG_LEVEL=${ACCESS_LOG_LEVEL:-}
       - AGY_DEFAULT_MODEL=${AGY_DEFAULT_MODEL:-gemini-3.8-flash-medium}
       - AGY_DEFAULT_THINKING_EFFORT=${AGY_DEFAULT_THINKING_EFFORT:-medium}
       - OAUTH_CLIENT_ID=${OAUTH_CLIENT_ID:-}

@@ -110,7 +110,7 @@ RememberBot follows a clean, modular multi-tier architecture. See [`docs/archite
 - **`app/storage.py` & `app/agy_client.py`**: Lean, backward-compatible facades delegating cleanly to the service layer.
 - **`app/main.py`**: Lean application entry point and middleware configuration.
 - **`app/static/js/`**: Modular Vanilla ES6 frontend (`state`, `api`, `components`, `utils`).
-- **`app/logging_config.py`**: Centralized structured logging.
+- **`app/logging_config.py`**: Centralized structured logging with `contextvars` request/user/session correlation and `LOG_LEVEL`-coupled access-log gating.
 
 ## Configuration & Environment Variables
 
@@ -158,6 +158,7 @@ Docker Compose automatically loads variables from `.env`.
 | `ICON_GENERATION_TIMEOUT_SECONDS` | `float` | `180.0` | Timeout in seconds for background icon generation. |
 | `LOG_LEVEL` | `str` | `INFO` | Log severity level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). |
 | `LOG_FORMAT` | `str` | `text` | Log format: `text` (human-readable) or `json` (structured NDJSON). |
+| `ACCESS_LOG_LEVEL` | `str` | *(auto)* | Optional override for Uvicorn HTTP access logs. Defaults to `WARNING` (suppressed) when `LOG_LEVEL=INFO`, and `INFO` when `LOG_LEVEL=DEBUG`. |
 | `CORS_ALLOWED_ORIGINS` | `list[str]` | `http://localhost:8000,http://127.0.0.1:8000` | Comma-separated list of allowed CORS origins. |
 
 > [!NOTE]

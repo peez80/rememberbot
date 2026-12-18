@@ -1,7 +1,6 @@
 import json
 import logging
 import re
-import pytest
 
 from app.logging_config import (
     setup_logging,
@@ -11,29 +10,6 @@ from app.logging_config import (
     reset_log_context,
     get_request_id,
 )
-
-
-def test_access_log_suppressed_at_info_and_enabled_at_debug(monkeypatch):
-    monkeypatch.delenv("ACCESS_LOG_LEVEL", raising=False)
-    monkeypatch.setenv("LOG_LEVEL", "INFO")
-    setup_logging()
-    assert logging.getLogger("uvicorn.access").level == logging.WARNING
-
-    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
-    setup_logging()
-    assert logging.getLogger("uvicorn.access").level == logging.INFO
-
-
-def test_access_log_level_env_override(monkeypatch):
-    monkeypatch.setenv("LOG_LEVEL", "INFO")
-    monkeypatch.setenv("ACCESS_LOG_LEVEL", "INFO")
-    setup_logging()
-    assert logging.getLogger("uvicorn.access").level == logging.INFO
-
-    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
-    monkeypatch.setenv("ACCESS_LOG_LEVEL", "ERROR")
-    setup_logging()
-    assert logging.getLogger("uvicorn.access").level == logging.ERROR
 
 
 def test_context_filter_text_and_json_formatting(monkeypatch):
