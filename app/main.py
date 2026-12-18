@@ -1,6 +1,7 @@
 import os
 import re
 import html
+import uuid
 import asyncio
 import logging
 from contextlib import asynccontextmanager
@@ -21,7 +22,7 @@ from .models import (
     AuthStatusResponse,
 )
 
-from .logging_config import setup_logging
+from .logging_config import setup_logging, set_log_context, reset_log_context
 
 setup_logging()
 logger = logging.getLogger(__name__)
@@ -120,6 +121,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="RememberBot", lifespan=lifespan)
 
+_VALID_REQUEST_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,32}$")
+
+
 # SEC-09: Global HTTP Security Headers Middleware
 @app.middleware("http")
 async def add_security_headers(request: Request, call_next):
@@ -145,6 +149,20 @@ async def add_security_headers(request: Request, call_next):
         )
     return response
 
+
+@app.middleware("http")
+async def add_request_context(request: Request, call_next):
+    incoming_req_id = request.headers.get("X-Request-ID", "").strip()
+    req_id = incoming_req_id if _VALID_REQUEST_ID_RE.match(incoming_req_id) else uuid.uuid4().hex[:8]
+    tokens = set_log_context(request_id=req_id, username="", session_id="")
+    try:
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = req_id
+        return response
+    finally:
+        reset_log_context(tokens)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ALLOWED_ORIGINS,
@@ -162,7 +180,10 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
     log_fn = logger.error if exc.status_code >= 500 else logger.warning
-    log_fn(f"HTTP {exc.status_code} on {request.method} {request.url.path}: {exc.detail}")
+    log_fn(
+        f"HTTP {exc.status_code} on {request.method} {request.url.path}: {exc.detail}",
+        exc_info=(exc.status_code >= 500),
+    )
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
 
 @app.exception_handler(Exception)

@@ -9,6 +9,7 @@ from typing import Dict, Any, Optional
 
 from fastapi import Request, HTTPException
 
+from app.logging_config import set_log_context
 from app.core.config import (
     DATA_DIR,
     MAX_LOGIN_ATTEMPTS,
@@ -174,11 +175,12 @@ class AuthService:
         username = self.verify_session(session_token)
         if not username:
             raise HTTPException(status_code=401, detail="Not authenticated")
+        set_log_context(username=username)
         return username
 
 
 # Global instance
 auth_service = AuthService()
 
-def get_current_user(request: Request) -> str:
+async def get_current_user(request: Request) -> str:
     return auth_service.get_current_user(request)

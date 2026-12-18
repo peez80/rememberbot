@@ -7,6 +7,7 @@ from fastapi import APIRouter, Response, UploadFile, File, HTTPException, Depend
 from fastapi.responses import FileResponse
 
 from app.core.tasks import supervisor, fire_and_forget
+from app.logging_config import set_log_context
 from app.core.config import (
     MAX_ZIP_UPLOAD_SIZE,
     AGY_DEFAULT_MODEL,
@@ -61,6 +62,7 @@ async def get_session_status_endpoint(session_id: str, username: str = Depends(g
     if not is_safe_session_id(session_id):
         logger.warning(f"Invalid session_id in status check: '{session_id}' by user '{username}'")
         raise HTTPException(status_code=400, detail="Ungültige Sitzungs-ID")
+    set_log_context(session_id=session_id)
 
     exists = await session_service.check_session_exists(username, session_id)
     if not exists:
@@ -86,6 +88,7 @@ async def get_history_endpoint(session_id: str, response: Response, username: st
     if not is_safe_session_id(session_id):
         logger.warning(f"Invalid session_id in history check: '{session_id}' by user '{username}'")
         raise HTTPException(status_code=400, detail="Ungültige Sitzungs-ID")
+    set_log_context(session_id=session_id)
 
     exists = await session_service.check_session_exists(username, session_id)
     if not exists:
@@ -125,6 +128,7 @@ async def get_session_icon(session_id: str, username: str = Depends(get_current_
     if not is_safe_session_id(session_id):
         logger.warning(f"Invalid session_id in icon check: '{session_id}' by user '{username}'")
         raise HTTPException(status_code=400, detail="Ungültige Sitzungs-ID")
+    set_log_context(session_id=session_id)
 
     icon_path = storage_service.get_session_icon_path(username, session_id)
     if icon_path and os.path.exists(icon_path):
@@ -146,6 +150,7 @@ async def delete_session_endpoint(session_id: str, username: str = Depends(get_c
     if not is_safe_session_id(session_id):
         logger.warning(f"Invalid session_id in delete request: '{session_id}' by user '{username}'")
         raise HTTPException(status_code=400, detail="Ungültige Sitzungs-ID")
+    set_log_context(session_id=session_id)
 
     if supervisor.is_session_active(username, session_id):
         logger.warning(f"Rejected deletion of actively running session {session_id} by user '{username}'")
@@ -166,6 +171,7 @@ async def get_settings_endpoint(session_id: str, username: str = Depends(get_cur
     if not is_safe_session_id(session_id):
         logger.warning(f"Invalid session_id in settings check: '{session_id}' by user '{username}'")
         raise HTTPException(status_code=400, detail="Ungültige Sitzungs-ID")
+    set_log_context(session_id=session_id)
 
     exists = await session_service.check_session_exists(username, session_id)
     if not exists:
@@ -180,6 +186,7 @@ async def update_settings_endpoint(session_id: str, req: SessionSettingsRequest,
     if not is_safe_session_id(session_id):
         logger.warning(f"Invalid session_id in settings update: '{session_id}' by user '{username}'")
         raise HTTPException(status_code=400, detail="Ungültige Sitzungs-ID")
+    set_log_context(session_id=session_id)
 
     exists = await session_service.check_session_exists(username, session_id)
     if not exists:
@@ -219,6 +226,7 @@ async def update_title_endpoint(session_id: str, req: SessionTitleRequest, usern
     if not is_safe_session_id(session_id):
         logger.warning(f"Invalid session_id in title update: '{session_id}' by user '{username}'")
         raise HTTPException(status_code=400, detail="Ungültige Sitzungs-ID")
+    set_log_context(session_id=session_id)
 
     exists = await session_service.check_session_exists(username, session_id)
     if not exists:
@@ -261,6 +269,7 @@ async def export_session_endpoint(session_id: str, username: str = Depends(get_c
     if not is_safe_session_id(session_id):
         logger.warning(f"Invalid session_id in export request: '{session_id}' by user '{username}'")
         raise HTTPException(status_code=400, detail="Ungültige Sitzungs-ID")
+    set_log_context(session_id=session_id)
 
     exists = await session_service.check_session_exists(username, session_id)
     if not exists:
@@ -296,6 +305,7 @@ async def import_session_endpoint(session_id: str, file: UploadFile = File(...),
     if not is_safe_session_id(session_id):
         logger.warning(f"Invalid session_id in import request: '{session_id}' by user '{username}'")
         raise HTTPException(status_code=400, detail="Ungültige Sitzungs-ID")
+    set_log_context(session_id=session_id)
 
     exists = await session_service.check_session_exists(username, session_id)
     if not exists:
