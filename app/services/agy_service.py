@@ -4,6 +4,7 @@ import json
 import time
 import uuid
 import asyncio
+import inspect
 import logging
 import subprocess
 from typing import List, Dict, Any, Optional, Tuple, AsyncGenerator
@@ -22,6 +23,40 @@ from app.core.config import (
 from app.core.formatters import format_thought_blocks, sanitize_svg
 
 logger = logging.getLogger(__name__)
+
+_MAX_LOG_TEXT_CHARS = 4000
+_MAX_NON_JSON_SNIPPETS = 20
+_MAX_NON_JSON_LINE_CHARS = 300
+
+
+def _format_sanitized_cmd(cmd: List[str]) -> str:
+    """Formats a CLI command for safe logging without exposing raw prompt content."""
+    log_cmd = list(cmd)
+    if "--prompt" in log_cmd:
+        idx = log_cmd.index("--prompt")
+        if idx + 1 < len(log_cmd):
+            prompt_len = len(log_cmd[idx + 1])
+            log_cmd[idx + 1] = f"<len={prompt_len} chars>"
+    return " ".join(log_cmd)
+
+
+def _truncate_log_text(text: str, max_chars: int = _MAX_LOG_TEXT_CHARS) -> str:
+    """Truncates long diagnostic text for bounded log output."""
+    if len(text) <= max_chars:
+        return text
+    return f"{text[:max_chars]}... [truncated, total {len(text)} chars]"
+
+
+async def _drain_stderr(stderr_stream) -> bytes:
+    """Reads all bytes from stderr concurrently; handles StreamReader, AsyncMock, and MagicMock."""
+    if stderr_stream is None:
+        return b""
+    res = stderr_stream.read()
+    if inspect.isawaitable(res):
+        data = await res
+        return data if isinstance(data, (bytes, bytearray)) else b""
+    return res if isinstance(res, (bytes, bytearray)) else b""
+
 
 class AGYService:
     def __init__(self, executable_path: str = AGY_EXECUTABLE_PATH):
@@ -218,14 +253,20 @@ class AGYService:
             cmd.extend(["--conversation", conversation_id])
         cmd.extend(["--prompt", prompt])
 
-        log_cmd = cmd.copy()
-        if "--prompt" in log_cmd:
-            log_cmd[log_cmd.index("--prompt") + 1] = "<PROMPT_PLACEHOLDER>"
-        logger.debug(f"Executing agy stream command: {' '.join(log_cmd)}")
+        sanitized_cmd = _format_sanitized_cmd(cmd)
+        logger.debug(f"Executing agy stream command: {sanitized_cmd}")
 
         t_start = time.perf_counter()
-        logger.info("Starte agy CLI (Stream)...")
+        logger.info(
+            "Starte agy CLI (Stream) (model=%s, effort=%s, conv=%s, prompt_len=%d, cmd=%s)",
+            effective_model or "default",
+            effective_effort or "default",
+            conversation_id or "new",
+            len(prompt),
+            sanitized_cmd,
+        )
 
+        stderr_task: Optional[asyncio.Task] = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -235,8 +276,16 @@ class AGYService:
             )
             logger.info(f"agy CLI (Stream) gestartet (PID: {process.pid})")
 
+            stderr_task = asyncio.create_task(_drain_stderr(process.stderr))
+
             full_reply = ""
-            result_emitted = False
+            final_reply: Optional[str] = None
+            result_usage = None
+            stream_error: Optional[str] = None
+            delta_count = 0
+            non_json_count = 0
+            non_json_lines: List[str] = []
+            unknown_events: set[str] = set()
 
             while True:
                 line_bytes = await process.stdout.readline()
@@ -256,37 +305,96 @@ class AGYService:
                         su = event_data.get("step_update", {})
                         delta = su.get("text_delta")
                         if delta:
+                            delta_count += 1
                             full_reply += delta
                             yield {"type": "delta", "text": delta}
+                    elif event_name == "error":
+                        err_obj = event_data.get("error")
+                        if isinstance(err_obj, dict):
+                            err_msg = err_obj.get("message") or json.dumps(err_obj, ensure_ascii=False)
+                        else:
+                            err_msg = str(err_obj or event_data.get("message") or line_str)
+                        stream_error = _truncate_log_text(err_msg, 1000)
+                        logger.error(f"agy stream emitted error event: {stream_error}")
                     elif event_name == "result":
                         result_data = event_data.get("result", {})
-                        resp = result_data.get("response", full_reply)
-                        result_emitted = True
-                        yield {
-                            "type": "done",
-                            "reply": resp if resp else full_reply,
-                            "context_truncated": False,
-                            "usage": result_data.get("usage")
-                        }
+                        if isinstance(result_data, dict) and (result_data.get("is_error") or result_data.get("error")):
+                            err_detail = result_data.get("error") or result_data.get("response") or "result marked as error"
+                            stream_error = _truncate_log_text(str(err_detail), 1000)
+                            logger.error(f"agy stream result event reported error: {stream_error}")
+                        else:
+                            resp = result_data.get("response", full_reply) if isinstance(result_data, dict) else full_reply
+                            final_reply = resp if resp else full_reply
+                            result_usage = result_data.get("usage") if isinstance(result_data, dict) else None
+                    else:
+                        if event_name:
+                            unknown_events.add(str(event_name))
+                        logger.debug(f"Unhandled agy stream event '{event_name}': {_truncate_log_text(line_str, 500)}")
                 except json.JSONDecodeError:
-                    logger.debug(f"Non-JSON output from agy stream: {line_str}")
+                    non_json_count += 1
+                    snippet = _truncate_log_text(line_str, _MAX_NON_JSON_LINE_CHARS)
+                    if len(non_json_lines) < _MAX_NON_JSON_SNIPPETS:
+                        non_json_lines.append(snippet)
+                    logger.warning(f"Non-JSON output from agy stream stdout: {snippet}")
                     continue
 
             await process.wait()
+            stderr_bytes = await stderr_task
+            stderr_task = None
+            stderr_text = _truncate_log_text(stderr_bytes.decode('utf-8', errors='replace').strip()) if stderr_bytes else ""
+
+            effective_reply = final_reply if final_reply is not None else full_reply
             t_end = time.perf_counter()
-            logger.info(f"agy CLI (Stream) beendet in {t_end - t_start:.2f}s (Exit-Code: {process.returncode})")
+            logger.info(
+                f"agy CLI (Stream) beendet in {t_end - t_start:.2f}s "
+                f"(Exit-Code: {process.returncode}, deltas={delta_count}, reply_len={len(effective_reply)}, "
+                f"non_json={non_json_count}, unknown_events={len(unknown_events)})"
+            )
 
             if process.returncode != 0:
-                stderr_bytes = await process.stderr.read()
-                stderr_text = stderr_bytes.decode('utf-8', errors='replace').strip()
-                logger.error(f"agy stream process exited with code {process.returncode}: {stderr_text}")
-
-            if not result_emitted:
+                non_json_diag = f" | stdout_non_json={non_json_lines}" if non_json_lines else ""
+                logger.error(
+                    f"agy stream process exited with code {process.returncode} "
+                    f"(cmd={sanitized_cmd}): {stderr_text or '<empty stderr>'}{non_json_diag}"
+                )
                 yield {
-                    "type": "done",
-                    "reply": full_reply,
-                    "context_truncated": False
+                    "type": "error",
+                    "error": f"agy exited with code {process.returncode}",
                 }
+                return
+
+            if stderr_text:
+                logger.warning(f"agy stream stderr (Exit-Code 0): {stderr_text}")
+
+            if stream_error:
+                logger.error(f"agy stream failed with error event: {stream_error}")
+                yield {
+                    "type": "error",
+                    "error": stream_error,
+                }
+                return
+
+            if not effective_reply.strip():
+                logger.error(
+                    "agy stream completed with empty reply (Exit-Code: 0, cmd=%s, unknown_events=%s, "
+                    "non_json=%s, stderr=%s)",
+                    sanitized_cmd,
+                    sorted(unknown_events) if unknown_events else [],
+                    non_json_lines if non_json_lines else [],
+                    stderr_text or "<empty>",
+                )
+                yield {
+                    "type": "error",
+                    "error": "Empty response from agy",
+                }
+                return
+
+            yield {
+                "type": "done",
+                "reply": effective_reply,
+                "context_truncated": False,
+                "usage": result_usage,
+            }
 
         except FileNotFoundError:
             logger.warning("agy executable not found for stream. Returning mock stream.")
@@ -302,11 +410,16 @@ class AGYService:
         except Exception as e:
             logger.error(f"Error in stream_message: {e}", exc_info=True)
             yield {
-                "type": "done",
-                "reply": f"Fehler bei der Streaming-Verarbeitung: {e}",
-                "context_truncated": False
+                "type": "error",
+                "error": f"Fehler bei der Streaming-Verarbeitung: {e}",
             }
         finally:
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
+                try:
+                    await stderr_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             if history_file_path and os.path.exists(history_file_path):
                 try:
                     os.remove(history_file_path)
@@ -346,18 +459,23 @@ class AGYService:
             cmd.extend(["--conversation", conversation_id])
         cmd.extend(["--prompt", prompt])
 
-        log_cmd = cmd.copy()
-        if "--prompt" in log_cmd:
-            log_cmd[log_cmd.index("--prompt") + 1] = "<PROMPT_PLACEHOLDER>"
-
-        logger.debug(f"Executing agy command: {' '.join(log_cmd)}")
+        sanitized_cmd = _format_sanitized_cmd(cmd)
+        logger.debug(f"Executing agy command: {sanitized_cmd}")
         MAX_RETRIES = 5
 
         try:
             for attempt in range(MAX_RETRIES + 1):
                 try:
                     t_agy_start = time.perf_counter()
-                    logger.info(f"Starte agy CLI (Versuch {attempt+1})...")
+                    logger.info(
+                        "Starte agy CLI (Versuch %d, model=%s, effort=%s, conv=%s, prompt_len=%d, cmd=%s)...",
+                        attempt + 1,
+                        effective_model or "default",
+                        effective_effort or "default",
+                        conversation_id or "new",
+                        len(prompt),
+                        sanitized_cmd,
+                    )
                     process = await asyncio.create_subprocess_exec(
                         *cmd,
                         stdout=asyncio.subprocess.PIPE,
@@ -368,17 +486,24 @@ class AGYService:
 
                     stdout_bytes, stderr_bytes = await process.communicate()
                     t_agy_end = time.perf_counter()
-                    logger.info(f"agy CLI Ausführung (Versuch {attempt+1}) beendet in {t_agy_end - t_agy_start:.2f}s (Exit-Code: {process.returncode})")
-
                     stdout_text = stdout_bytes.decode('utf-8', errors='replace')
                     stderr_text = stderr_bytes.decode('utf-8', errors='replace')
+                    logger.info(
+                        f"agy CLI Ausführung (Versuch {attempt+1}) beendet in {t_agy_end - t_agy_start:.2f}s "
+                        f"(Exit-Code: {process.returncode}, reply_len={len(stdout_text.strip())})"
+                    )
 
                     if process.returncode != 0:
                         raise subprocess.CalledProcessError(
                             process.returncode, cmd, output=stdout_text, stderr=stderr_text
                         )
 
+                    if stderr_text.strip():
+                        logger.warning(f"agy CLI stderr (Exit-Code 0): {_truncate_log_text(stderr_text.strip())}")
+
                     output = stdout_text.strip()
+                    if not output:
+                        logger.warning(f"agy CLI returned empty stdout (Exit-Code 0, cmd={sanitized_cmd})")
                     output = format_thought_blocks(output, is_streaming=False)
 
                     return {
@@ -525,8 +650,8 @@ class AGYService:
                         if 'tmp_path' in locals() and os.path.exists(tmp_path):
                             try:
                                 os.remove(tmp_path)
-                            except OSError:
-                                pass
+                            except OSError as cleanup_err:
+                                logger.debug(f"Failed to remove temp icon file {tmp_path}: {cleanup_err}")
                         logger.error(f"Failed to save generated icon SVG to {output_path}: {e}", exc_info=True)
                         return
 
