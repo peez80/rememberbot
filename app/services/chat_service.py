@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, AsyncGenerator, Tuple, Set
 
-from app.logging_config import get_request_id, set_log_context
+from app.logging_config import get_request_id, set_log_context, reset_log_context
 from app.core.formatters import format_local_links
 from app.core.tasks import supervisor, fire_and_forget
 from app.services.storage_service import StorageService, storage_service as default_storage_service
@@ -261,7 +261,7 @@ class ChatService:
         if not message_id:
             message_id = uuid.uuid4().hex
 
-        set_log_context(username=username, session_id=session_id)
+        ctx_tokens = set_log_context(username=username, session_id=session_id)
 
         turn_lock = self._session_turn_locks[session_id]
         is_queued = self._active_or_queued_count[session_id] > 0
@@ -378,7 +378,7 @@ class ChatService:
         if not message_id:
             message_id = uuid.uuid4().hex
 
-        set_log_context(username=username, session_id=session_id)
+        ctx_tokens = set_log_context(username=username, session_id=session_id)
 
         turn_lock = self._session_turn_locks[session_id]
         lock_acquire_task = asyncio.create_task(turn_lock.acquire())
@@ -569,7 +569,12 @@ class ChatService:
                 raise
             except BaseException:
                 supervisor.unregister_session(username, session_id, turn_id=message_id)
-                raise
+                err_payload = json.dumps(
+                    {"type": "error", "error": self._format_user_error_message()},
+                    ensure_ascii=False,
+                )
+                yield f"event: error\ndata: {err_payload}\n\n"
+                return
 
             if is_queued:
                 await queue.put({"type": "queued", "message_id": message_id})
@@ -584,6 +589,11 @@ class ChatService:
         except asyncio.CancelledError:
             logger.info(f"SSE client disconnected for session {session_id} (user '{username}'). Task continues in background.")
             raise
+        finally:
+            try:
+                reset_log_context(ctx_tokens)
+            except ValueError:
+                pass
 
 
 

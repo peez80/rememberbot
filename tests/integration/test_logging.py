@@ -538,5 +538,32 @@ def test_access_log_level_env_override(monkeypatch):
     assert logging.getLogger("uvicorn.access").level == logging.ERROR
 
 
+def test_unhandled_500_preserves_request_id_header_and_log_context(caplog):
+    from app.logging_config import ContextFilter
+    test_client = TestClient(app, raise_server_exceptions=False)
+
+    @app.get("/api/test-unhandled-500-ctx")
+    async def crash_500_ctx():
+        raise RuntimeError("Boom unhandled 500")
+
+    ctx_filter = ContextFilter()
+    caplog.handler.addFilter(ctx_filter)
+    try:
+        with caplog.at_level(logging.ERROR, logger="app.main"):
+            res = test_client.get(
+                "/api/test-unhandled-500-ctx",
+                headers={"X-Request-ID": "crash500_id"},
+            )
+    finally:
+        caplog.handler.removeFilter(ctx_filter)
+
+    assert res.status_code == 500
+    assert res.headers.get("X-Request-ID") == "crash500_id"
+    err_records = [r for r in caplog.records if "Boom unhandled 500" in r.message]
+    assert len(err_records) >= 1
+    assert getattr(err_records[-1], "request_id", "") == "crash500_id"
+
+
+
 
 

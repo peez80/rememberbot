@@ -66,10 +66,18 @@ async def validate_agy_default_configuration():
     probe_cmd.extend(["--prompt", "ping"])
 
     try:
+        import time
+        t_probe_start = time.perf_counter()
         process = await asyncio.create_subprocess_exec(
             *probe_cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
+        )
+        logger.info(
+            "Startup-Validierung agy gestartet (PID: %s, model=%s, effort=%s)",
+            process.pid,
+            AGY_DEFAULT_MODEL or "default",
+            AGY_DEFAULT_THINKING_EFFORT or "default",
         )
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(process.communicate(), timeout=10.0)
@@ -82,10 +90,14 @@ async def validate_agy_default_configuration():
             )
             return
 
+        dur = time.perf_counter() - t_probe_start
         if process.returncode == 0:
+            stderr_str = stderr_bytes.decode('utf-8', errors='replace').strip() if stderr_bytes else ""
+            if stderr_str:
+                logger.warning(f"Startup-Validierung agy stderr (Exit-Code 0): {stderr_str}")
             logger.info(
-                f"Startup-Validierung der agy Default-Konfiguration erfolgreich: "
-                f"Modell='{AGY_DEFAULT_MODEL}', Thinking Effort='{AGY_DEFAULT_THINKING_EFFORT}'."
+                f"Startup-Validierung der agy Default-Konfiguration erfolgreich in {dur:.2f}s "
+                f"(Exit-Code: 0, Modell='{AGY_DEFAULT_MODEL}', Thinking Effort='{AGY_DEFAULT_THINKING_EFFORT}')."
             )
         else:
             stderr_str = stderr_bytes.decode('utf-8', errors='replace').strip()
@@ -154,6 +166,7 @@ async def add_security_headers(request: Request, call_next):
 async def add_request_context(request: Request, call_next):
     incoming_req_id = request.headers.get("X-Request-ID", "").strip()
     req_id = incoming_req_id if _VALID_REQUEST_ID_RE.match(incoming_req_id) else uuid.uuid4().hex[:8]
+    request.state.request_id = req_id
     tokens = set_log_context(request_id=req_id, username="", session_id="")
     try:
         response = await call_next(request)
@@ -188,8 +201,15 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    logger.error(f"Unhandled exception on {request.method} {request.url.path}: {exc}", exc_info=True)
-    return JSONResponse(status_code=500, content={"error": "Interner Serverfehler"})
+    req_id = getattr(request.state, "request_id", "")
+    tokens = set_log_context(request_id=req_id) if req_id else {}
+    try:
+        logger.error(f"Unhandled exception on {request.method} {request.url.path}: {exc}", exc_info=True)
+    finally:
+        if tokens:
+            reset_log_context(tokens)
+    headers = {"X-Request-ID": req_id} if req_id else None
+    return JSONResponse(status_code=500, content={"error": "Interner Serverfehler"}, headers=headers)
 
 # Initialize storage on startup
 init_storage()

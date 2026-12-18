@@ -490,3 +490,54 @@ async def test_process_message_empty_stdout_logs_warning(agy_service, tmp_path, 
     )
 
 
+@pytest.mark.asyncio
+async def test_drain_stderr_bounds_memory_on_stream_reader():
+    import asyncio
+    from app.services.agy_service import _drain_stderr
+
+    reader = asyncio.StreamReader()
+    payload = b"x" * (100 * 1024)  # 100 KB > 64 KB cap
+    reader.feed_data(payload)
+    reader.feed_eof()
+
+    captured = await _drain_stderr(reader)
+    assert len(captured) <= 65536
+    assert reader.at_eof()
+
+
+@pytest.mark.asyncio
+async def test_agy_icon_and_catalog_log_enriched_metadata(agy_service, tmp_path, caplog):
+    import logging
+    from app.core.config import MODEL_CATALOG
+
+    # 1. get_model_catalog logs sanitized command, PID, duration, and exit-0 stderr warning
+    cat_proc = AsyncMock()
+    cat_proc.communicate = AsyncMock(return_value=(b"  test-custom-model-medium  Custom Flash\n", b"catalog warning"))
+    cat_proc.returncode = 0
+    cat_proc.pid = 8181
+
+    with patch.dict(MODEL_CATALOG, dict(MODEL_CATALOG), clear=True):
+        with patch("asyncio.create_subprocess_exec", return_value=cat_proc):
+            with caplog.at_level(logging.INFO, logger="app.services.agy_service"):
+                await agy_service.get_model_catalog(force_refresh=True)
+
+    assert "8181" in caplog.text
+    assert "catalog warning" in caplog.text
+
+    # 2. generate_chat_icon logs PID, prompt_len, and exit-0 stderr warning
+    caplog.clear()
+    icon_proc = AsyncMock()
+    icon_proc.communicate = AsyncMock(return_value=(b"<svg><rect/></svg>", b"icon stderr note"))
+    icon_proc.returncode = 0
+    icon_proc.pid = 9292
+
+    with patch("asyncio.create_subprocess_exec", return_value=icon_proc):
+        with caplog.at_level(logging.INFO, logger="app.services.agy_service"):
+            await agy_service.generate_chat_icon("Icon Test", str(tmp_path / "icon.svg"))
+
+    assert "9292" in caplog.text
+    assert "prompt_len=" in caplog.text
+    assert "icon stderr note" in caplog.text
+
+
+

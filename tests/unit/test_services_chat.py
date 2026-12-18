@@ -454,23 +454,53 @@ async def test_stream_chat_generator_partial_delta_then_error_emits_sse_error_an
 @pytest.mark.asyncio
 async def test_stream_chat_generator_preparation_failure_logs_traceback(chat_service, caplog):
     import logging
+    from app.logging_config import set_log_context, reset_log_context
 
     username = "alice"
     session_id = await chat_service.session_service.create_session(username, "Prep Fail Chat")
 
-    with patch.object(chat_service, "_prepare_chat_turn", side_effect=RuntimeError("disk full")):
-        with caplog.at_level(logging.ERROR, logger="app.services.chat_service"):
-            with pytest.raises(RuntimeError, match="disk full"):
-                async for _ in chat_service.stream_chat_generator(
-                    username=username, session_id=session_id, message="Hi"
-                ):
-                    pass
-            # Let background_stream_consumer task finish logging
-            await asyncio.sleep(0.05)
+    tokens = set_log_context(request_id="prepfail1")
+    try:
+        with patch.object(chat_service, "_prepare_chat_turn", side_effect=RuntimeError("disk full")):
+            with caplog.at_level(logging.ERROR, logger="app.services.chat_service"):
+                chunks = [
+                    c
+                    async for c in chat_service.stream_chat_generator(
+                        username=username, session_id=session_id, message="Hi"
+                    )
+                ]
+                await asyncio.sleep(0.05)
+    finally:
+        reset_log_context(tokens)
 
+    combined = "".join(chunks)
+    assert "event: error" in combined
+    assert "req=prepfail1" in combined
     prep_records = [r for r in caplog.records if "Preparation failed" in r.message]
     assert len(prep_records) >= 1
     assert prep_records[-1].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_generator_resets_log_context_on_exit(chat_service):
+    from app.logging_config import username_var, session_id_var
+
+    username = "alice"
+    session_id = await chat_service.session_service.create_session(username, "Ctx Reset Chat")
+
+    async def mock_stream(*args, **kwargs):
+        yield {"type": "done", "reply": "All good"}
+
+    with patch.object(chat_service._agy, "stream_message", side_effect=mock_stream):
+        _ = [
+            c
+            async for c in chat_service.stream_chat_generator(
+                username=username, session_id=session_id, message="Hi"
+            )
+        ]
+
+    assert username_var.get() == ""
+    assert session_id_var.get() == ""
 
 
 @pytest.mark.asyncio

@@ -47,15 +47,25 @@ def _truncate_log_text(text: str, max_chars: int = _MAX_LOG_TEXT_CHARS) -> str:
     return f"{text[:max_chars]}... [truncated, total {len(text)} chars]"
 
 
-async def _drain_stderr(stderr_stream) -> bytes:
-    """Reads all bytes from stderr concurrently; handles StreamReader, AsyncMock, and MagicMock."""
+async def _drain_stderr(stderr_stream, max_bytes: int = 65536) -> bytes:
+    """Reads stderr concurrently without deadlocks; bounds memory for real StreamReaders."""
     if stderr_stream is None:
         return b""
+    if isinstance(stderr_stream, asyncio.StreamReader):
+        buf = bytearray()
+        while True:
+            chunk = await stderr_stream.read(4096)
+            if not chunk:
+                break
+            remaining = max_bytes - len(buf)
+            if remaining > 0:
+                buf.extend(chunk[:remaining])
+        return bytes(buf)
     res = stderr_stream.read()
     if inspect.isawaitable(res):
         data = await res
-        return data if isinstance(data, (bytes, bytearray)) else b""
-    return res if isinstance(res, (bytes, bytearray)) else b""
+        return data[:max_bytes] if isinstance(data, (bytes, bytearray)) else b""
+    return res[:max_bytes] if isinstance(res, (bytes, bytearray)) else b""
 
 
 class AGYService:
@@ -83,11 +93,17 @@ class AGYService:
                 return self._cached_model_catalog
 
             cmd = [self.executable_path, "models"]
+            t_cat_start = time.perf_counter()
             try:
                 process = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                )
+                logger.info(
+                    "Starte agy CLI (models) (PID: %s, cmd=%s)",
+                    process.pid,
+                    _format_sanitized_cmd(cmd),
                 )
                 try:
                     stdout_bytes, stderr_bytes = await asyncio.wait_for(
@@ -102,14 +118,19 @@ class AGYService:
                     self._cached_model_catalog = dict(MODEL_CATALOG)
                     return self._cached_model_catalog
 
+                dur = time.perf_counter() - t_cat_start
                 if process.returncode == 0:
+                    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip() if stderr_bytes else ""
+                    if stderr_text:
+                        logger.warning(f"'agy models' stderr (Exit-Code 0): {_truncate_log_text(stderr_text)}")
                     stdout_text = stdout_bytes.decode("utf-8", errors="replace")
                     parsed = parse_agy_models_output(stdout_text)
                     if len(parsed) > 1:
                         MODEL_CATALOG.update(parsed)
                         self._cached_model_catalog = dict(parsed)
                         logger.info(
-                            f"Modell-Katalog erfolgreich via 'agy models' geladen ({len(parsed) - 1} Modelle)."
+                            f"Modell-Katalog erfolgreich via 'agy models' geladen in {dur:.2f}s "
+                            f"(Exit-Code: 0, {len(parsed) - 1} Modelle)."
                         )
                         return self._cached_model_catalog
                     logger.warning(
@@ -613,12 +634,19 @@ class AGYService:
 
         try:
             t_icon_start = time.perf_counter()
-            logger.info(f"Starte agy CLI für Icon-Generierung ('{title}')...")
+            sanitized_icon_cmd = _format_sanitized_cmd(cmd)
+            logger.info(
+                "Starte agy CLI für Icon-Generierung ('%s', prompt_len=%d, cmd=%s)...",
+                title,
+                len(prompt),
+                sanitized_icon_cmd,
+            )
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
+            logger.info(f"agy CLI für Icon-Generierung gestartet (PID: {process.pid})")
             try:
                 stdout_bytes, stderr_bytes = await asyncio.wait_for(process.communicate(), timeout=ICON_GENERATION_TIMEOUT_SECONDS)
             except asyncio.TimeoutError:
@@ -628,9 +656,15 @@ class AGYService:
                 return
 
             t_icon_end = time.perf_counter()
-            logger.info(f"agy CLI für Icon-Generierung beendet in {t_icon_end - t_icon_start:.2f}s (Exit-Code: {process.returncode})")
+            logger.info(
+                f"agy CLI für Icon-Generierung beendet in {t_icon_end - t_icon_start:.2f}s "
+                f"(Exit-Code: {process.returncode}, reply_len={len(stdout_bytes or b'')})"
+            )
 
             if process.returncode == 0:
+                stderr_warn = stderr_bytes.decode('utf-8', errors='replace').strip() if stderr_bytes else ""
+                if stderr_warn:
+                    logger.warning(f"agy icon generation stderr (Exit-Code 0): {_truncate_log_text(stderr_warn)}")
                 output = stdout_bytes.decode('utf-8', errors='replace').strip()
                 # Strip thinking/thought blocks before regex matching to prevent corrupt extractions
                 clean_output = re.sub(r'<\s*(thought|thinking)\b[^>]*>[\s\S]*?<\s*/\s*\1\s*>', '', output, flags=re.IGNORECASE)
