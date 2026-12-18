@@ -389,5 +389,124 @@ async def test_chat_service_cancel_queued_message_skips_execution(chat_service):
         assert history[1]["text"] == "Reply to Msg 1"
 
 
+@pytest.mark.asyncio
+async def test_stream_chat_generator_emits_sse_error_and_skips_empty_history(chat_service, caplog):
+    import logging
+    from app.logging_config import set_log_context, reset_log_context
+
+    username = "alice"
+    session_id = await chat_service.session_service.create_session(username, "Error Stream Chat")
+
+    async def mock_stream(*args, **kwargs):
+        yield {"type": "error", "error": "raw internal stderr secret"}
+
+    tokens = set_log_context(request_id="deadbeef")
+    try:
+        with patch.object(chat_service._agy, "stream_message", side_effect=mock_stream):
+            with caplog.at_level(logging.ERROR, logger="app.services.chat_service"):
+                chunks = [
+                    c
+                    async for c in chat_service.stream_chat_generator(
+                        username=username, session_id=session_id, message="Trigger error"
+                    )
+                ]
+    finally:
+        reset_log_context(tokens)
+
+    combined = "".join(chunks)
+    assert "event: error" in combined
+    assert "event: done" not in combined
+    assert "req=deadbeef" in combined
+    assert "raw internal stderr secret" not in combined
+
+    history = await chat_service.session_service.get_session_history(username, session_id)
+    assert len(history) == 1
+    assert history[0]["is_user"] is True
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_generator_partial_delta_then_error_emits_sse_error_and_skips_history(chat_service):
+    username = "alice"
+    session_id = await chat_service.session_service.create_session(username, "Partial Error Chat")
+
+    async def mock_stream(*args, **kwargs):
+        yield {"type": "delta", "text": "Partial text"}
+        yield {"type": "error", "error": "crash mid-stream"}
+
+    with patch.object(chat_service._agy, "stream_message", side_effect=mock_stream):
+        chunks = [
+            c
+            async for c in chat_service.stream_chat_generator(
+                username=username, session_id=session_id, message="Hello"
+            )
+        ]
+
+    combined = "".join(chunks)
+    assert "event: delta" in combined
+    assert "event: error" in combined
+    assert "event: done" not in combined
+
+    history = await chat_service.session_service.get_session_history(username, session_id)
+    assert len(history) == 1
+    assert history[0]["is_user"] is True
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_generator_preparation_failure_logs_traceback(chat_service, caplog):
+    import logging
+
+    username = "alice"
+    session_id = await chat_service.session_service.create_session(username, "Prep Fail Chat")
+
+    with patch.object(chat_service, "_prepare_chat_turn", side_effect=RuntimeError("disk full")):
+        with caplog.at_level(logging.ERROR, logger="app.services.chat_service"):
+            with pytest.raises(RuntimeError, match="disk full"):
+                async for _ in chat_service.stream_chat_generator(
+                    username=username, session_id=session_id, message="Hi"
+                ):
+                    pass
+            # Let background_stream_consumer task finish logging
+            await asyncio.sleep(0.05)
+
+    prep_records = [r for r in caplog.records if "Preparation failed" in r.message]
+    assert len(prep_records) >= 1
+    assert prep_records[-1].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_generator_propagates_context_to_background_consumer(chat_service, caplog):
+    import logging
+    from app.logging_config import set_log_context, reset_log_context, ContextFilter
+
+    username = "alice"
+    session_id = await chat_service.session_service.create_session(username, "Context Chat")
+
+    async def mock_stream(*args, **kwargs):
+        yield {"type": "error", "error": "boom"}
+
+    ctx_filter = ContextFilter()
+    caplog.handler.addFilter(ctx_filter)
+    tokens = set_log_context(request_id="req99999", username=username, session_id=session_id)
+    try:
+        with patch.object(chat_service._agy, "stream_message", side_effect=mock_stream):
+            with caplog.at_level(logging.ERROR, logger="app.services.chat_service"):
+                _ = [
+                    c
+                    async for c in chat_service.stream_chat_generator(
+                        username=username, session_id=session_id, message="Hi"
+                    )
+                ]
+    finally:
+        reset_log_context(tokens)
+        caplog.handler.removeFilter(ctx_filter)
+
+    err_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(err_records) >= 1
+    assert getattr(err_records[-1], "request_id", "") == "req99999"
+    assert getattr(err_records[-1], "username", "") == "alice"
+    assert getattr(err_records[-1], "session_id", "") == session_id
+
+
+
 
 

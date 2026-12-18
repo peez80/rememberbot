@@ -93,16 +93,13 @@ class StorageService:
                         os.fsync(fn)
                 except (AttributeError, OSError, TypeError):
                     pass
-            try:
-                os.replace(tmp_path, filepath)
-            except (OSError, FileNotFoundError):
-                pass
+            os.replace(tmp_path, filepath)
         except Exception as e:
             if os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
-                except OSError:
-                    pass
+                except OSError as cleanup_err:
+                    logger.debug(f"Failed to remove temp file {tmp_path}: {cleanup_err}")
             logger.error(f"Failed atomic write to {filepath}: {e}", exc_info=True)
             raise
 

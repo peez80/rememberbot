@@ -133,3 +133,21 @@ def test_storage_facade_delegates_to_service(storage_service):
     assert callable(storage.atomic_write_json)
     assert callable(storage.create_session)
 
+
+def test_atomic_write_json_os_replace_failure_logs_and_raises(storage_service, tmp_path, caplog):
+    import logging
+    from unittest.mock import patch
+
+    target = os.path.join(str(tmp_path), "replace_fail.json")
+    with patch("os.replace", side_effect=OSError("cross-device link")):
+        with caplog.at_level(logging.ERROR, logger="app.services.storage_service"):
+            with pytest.raises(OSError, match="cross-device link"):
+                storage_service.atomic_write_json(target, {"k": "v"})
+
+    err_records = [r for r in caplog.records if "Failed atomic write" in r.message]
+    assert len(err_records) == 1
+    assert err_records[0].exc_info is not None
+    # Temporary file must be cleaned up
+    assert [f for f in os.listdir(str(tmp_path)) if ".tmp." in f] == []
+
+

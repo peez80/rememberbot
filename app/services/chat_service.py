@@ -7,6 +7,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, AsyncGenerator, Tuple, Set
 
+from app.logging_config import get_request_id, set_log_context
 from app.core.formatters import format_local_links
 from app.core.tasks import supervisor, fire_and_forget
 from app.services.storage_service import StorageService, storage_service as default_storage_service
@@ -35,6 +36,16 @@ class ChatService:
 
     def get_queued_count(self, session_id: str) -> int:
         return max(0, self._active_or_queued_count[session_id] - 1)
+
+    @staticmethod
+    def _format_user_error_message() -> str:
+        req_id = get_request_id()
+        if req_id:
+            return (
+                f"Streaming-Fehler: Die Antwort konnte nicht erzeugt werden "
+                f"(Referenz: req={req_id}). Bitte prüfe die Server-Logs."
+            )
+        return "Streaming-Fehler: Die Antwort konnte nicht erzeugt werden. Bitte prüfe die Server-Logs."
 
     async def cancel_queued_message(self, username: str, session_id: str, message_id: str) -> bool:
         # Remove from persistent session storage
@@ -250,6 +261,8 @@ class ChatService:
         if not message_id:
             message_id = uuid.uuid4().hex
 
+        set_log_context(username=username, session_id=session_id)
+
         turn_lock = self._session_turn_locks[session_id]
         is_queued = self._active_or_queued_count[session_id] > 0
         self._active_or_queued_count[session_id] += 1
@@ -342,8 +355,8 @@ class ChatService:
             if turn_lock.locked():
                 try:
                     turn_lock.release()
-                except RuntimeError:
-                    pass
+                except RuntimeError as lock_err:
+                    logger.debug("Turn lock already released for session %s: %s", session_id, lock_err)
             self._active_or_queued_count[session_id] = max(0, self._active_or_queued_count[session_id] - 1)
             supervisor.unregister_session(username, session_id, turn_id=message_id)
 
@@ -364,6 +377,8 @@ class ChatService:
     ) -> AsyncGenerator[str, None]:
         if not message_id:
             message_id = uuid.uuid4().hex
+
+        set_log_context(username=username, session_id=session_id)
 
         turn_lock = self._session_turn_locks[session_id]
         lock_acquire_task = asyncio.create_task(turn_lock.acquire())
@@ -403,7 +418,14 @@ class ChatService:
                 try:
                     await prep_task
                 except BaseException as e:
-                    logger.error("Preparation failed for session %s (turn %s): %s", session_id, message_id, e)
+                    logger.error(
+                        "Preparation failed for session %s (turn %s): %s",
+                        session_id,
+                        message_id,
+                        e,
+                        exc_info=True,
+                    )
+                    await queue.put({"type": "error", "error": self._format_user_error_message()})
                     lock_acquire_task.cancel()
                     return
 
@@ -475,6 +497,17 @@ class ChatService:
                         text_chunk = event.get("text", "")
                         full_raw_reply += text_chunk
                         await queue.put({"type": "delta", "text": text_chunk})
+                    elif event_type == "error":
+                        err_detail = event.get("error", "Unknown agy stream error")
+                        logger.error(
+                            "Stream error from agy for session %s (turn %s): %s",
+                            session_id,
+                            message_id,
+                            err_detail,
+                        )
+                        done_saved = True
+                        await queue.put({"type": "error", "error": self._format_user_error_message()})
+                        break
                     elif event_type == "done":
                         raw_reply = event.get("reply", full_raw_reply)
                         finalized = await self._finalize_chat_turn(
@@ -511,13 +544,13 @@ class ChatService:
                     })
             except Exception as e:
                 logger.error(f"Error in background_stream_consumer for session {session_id}: {e}", exc_info=True)
-                await queue.put({"type": "error", "error": f"Streaming-Fehler: {str(e)}"})
+                await queue.put({"type": "error", "error": self._format_user_error_message()})
             finally:
                 if lock_acquired:
                     try:
                         turn_lock.release()
-                    except RuntimeError:
-                        pass
+                    except RuntimeError as lock_err:
+                        logger.debug("Turn lock already released in stream consumer for session %s: %s", session_id, lock_err)
                 else:
                     lock_acquire_task.cancel()
                 self._active_or_queued_count[session_id] = max(0, self._active_or_queued_count[session_id] - 1)
