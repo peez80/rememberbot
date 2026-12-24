@@ -42,6 +42,83 @@ export const scrollToBottom = (smooth = false) => {
     }
 };
 
+let onMessagesPrependedCallback = null;
+
+export const setOnMessagesPrepended = (callback) => {
+    onMessagesPrependedCallback = typeof callback === 'function' ? callback : null;
+};
+
+const prependMessageRange = (startIndex, endIndex, onRemoveQueued = null) => {
+    const chatContainer = getChatContainer();
+    if (!chatContainer) return [];
+
+    const messagesToPrepend = state.currentSessionHistory.slice(startIndex, endIndex);
+    if (messagesToPrepend.length === 0) return [];
+
+    const fragment = document.createDocumentFragment();
+    const prependedElements = [];
+
+    messagesToPrepend.forEach((msg, idx) => {
+        const msgFiles = msg.files || [];
+        const msgImages = (msg.images || msg.image_urls || []).length > 0
+            ? (msg.images || msg.image_urls)
+            : msgFiles.filter(f => f.is_image);
+        const historyIndex = startIndex + idx;
+        const msgDiv = createMessageElement(
+            msg.text,
+            msg.is_user,
+            msgImages,
+            msg.timestamp,
+            true,
+            true,
+            false,
+            msgFiles,
+            msg.id,
+            msg.status,
+            onRemoveQueued,
+            historyIndex
+        );
+        prependedElements.push(msgDiv);
+        fragment.appendChild(msgDiv);
+    });
+
+    const oldScrollHeight = chatContainer.scrollHeight;
+    chatContainer.prepend(fragment);
+    const newScrollHeight = chatContainer.scrollHeight;
+    chatContainer.scrollTop += (newScrollHeight - oldScrollHeight);
+
+    state.currentRenderStartIndex = startIndex;
+
+    if (onMessagesPrependedCallback) {
+        onMessagesPrependedCallback(prependedElements);
+    }
+
+    return prependedElements;
+};
+
+export const renderMessagesUpTo = (targetIndex, onRemoveQueued = null) => {
+    const chatContainer = getChatContainer();
+    if (!chatContainer) return [];
+    if (
+        typeof targetIndex !== 'number' ||
+        Number.isNaN(targetIndex) ||
+        targetIndex < 0 ||
+        targetIndex >= state.currentRenderStartIndex
+    ) {
+        return [];
+    }
+
+    const startIndex = Math.floor(targetIndex);
+    const endIndex = state.currentRenderStartIndex;
+    const wasPrepending = state.isPrependingMessages;
+    state.isPrependingMessages = true;
+    try {
+        return prependMessageRange(startIndex, endIndex, onRemoveQueued);
+    } finally {
+        state.isPrependingMessages = wasPrepending;
+    }
+};
+
 export const handleChatScroll = () => {
     const chatContainer = getChatContainer();
     if (!chatContainer) return;
@@ -49,37 +126,24 @@ export const handleChatScroll = () => {
 
     if (chatContainer.scrollTop < 100 && state.currentRenderStartIndex > 0 && !state.isPrependingMessages) {
         state.isPrependingMessages = true;
-        const nextStartIndex = Math.max(0, state.currentRenderStartIndex - state.MESSAGE_BATCH_SIZE);
-        const olderMessages = state.currentSessionHistory.slice(nextStartIndex, state.currentRenderStartIndex);
-        
-        if (olderMessages.length > 0) {
-            const fragment = document.createDocumentFragment();
-            olderMessages.forEach(msg => {
-                const msgFiles = msg.files || [];
-                const msgImages = (msg.images || msg.image_urls || []).length > 0 
-                    ? (msg.images || msg.image_urls) 
-                    : msgFiles.filter(f => f.is_image);
-                const msgDiv = createMessageElement(msg.text, msg.is_user, msgImages, msg.timestamp, true, true, false, msgFiles, msg.id, msg.status);
-                fragment.appendChild(msgDiv);
-            });
-
-            const oldScrollHeight = chatContainer.scrollHeight;
-            chatContainer.prepend(fragment);
-            const newScrollHeight = chatContainer.scrollHeight;
-            chatContainer.scrollTop += (newScrollHeight - oldScrollHeight);
-
-            state.currentRenderStartIndex = nextStartIndex;
+        try {
+            const nextStartIndex = Math.max(0, state.currentRenderStartIndex - state.MESSAGE_BATCH_SIZE);
+            prependMessageRange(nextStartIndex, state.currentRenderStartIndex);
+        } finally {
+            state.isPrependingMessages = false;
         }
-        state.isPrependingMessages = false;
     }
 };
 
-export const createMessageElement = (text, isUser, imagesData = [], timestampStr = null, isHistory = false, skipScroll = false, smoothScroll = false, filesData = [], messageId = null, status = null, onRemoveQueued = null) => {
+export const createMessageElement = (text, isUser, imagesData = [], timestampStr = null, isHistory = false, skipScroll = false, smoothScroll = false, filesData = [], messageId = null, status = null, onRemoveQueued = null, historyIndex = null) => {
     const chatContainer = getChatContainer();
     const msgDiv = document.createElement("div");
     msgDiv.className = `message ${isUser ? "user-message" : "ai-message"} ${isHistory ? "history-message" : "new-message"}${status === "queued" ? " queued-message" : ""}`;
     if (messageId) {
         msgDiv.dataset.messageId = messageId;
+    }
+    if (historyIndex !== null && historyIndex !== undefined) {
+        msgDiv.dataset.historyIndex = String(historyIndex);
     }
 
     if (timestampStr) {
@@ -263,10 +327,10 @@ export const markMessageProcessing = (msgDiv) => {
     if (bar) bar.remove();
 };
 
-export const appendMessage = (text, isUser, imagesData = [], timestampStr = null, skipScroll = false, smoothScroll = false, isHistory = false, filesData = [], messageId = null, status = null, onRemoveQueued = null, anchorElement = null) => {
+export const appendMessage = (text, isUser, imagesData = [], timestampStr = null, skipScroll = false, smoothScroll = false, isHistory = false, filesData = [], messageId = null, status = null, onRemoveQueued = null, anchorElement = null, historyIndex = null) => {
     const chatContainer = getChatContainer();
     if (!chatContainer) return null;
-    const msgDiv = createMessageElement(text, isUser, imagesData, timestampStr, isHistory, skipScroll, smoothScroll, filesData, messageId, status, onRemoveQueued);
+    const msgDiv = createMessageElement(text, isUser, imagesData, timestampStr, isHistory, skipScroll, smoothScroll, filesData, messageId, status, onRemoveQueued, historyIndex);
     if (anchorElement && anchorElement.parentNode === chatContainer) {
         anchorElement.insertAdjacentElement('afterend', msgDiv);
     } else {

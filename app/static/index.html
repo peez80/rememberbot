@@ -53,13 +53,36 @@
                     </div>
                 </div>
                 <div id="user-badge" class="user-badge" style="display: none;" title="Benutzer"></div>
+                <button id="chat-search-toggle-btn" class="icon-button" title="Im Chat suchen" aria-label="Im Chat suchen" disabled>
+                    <i class="ph-bold ph-magnifying-glass"></i>
+                </button>
                 <button id="system-prompt-btn" class="icon-button" title="Chat-Einstellungen" disabled>
                     <i class="ph-bold ph-faders"></i>
                 </button>
-                <button id="logout-btn" class="icon-button" title="Abmelden" style="margin-left: 0.5rem;">
+                <button id="logout-btn" class="icon-button" title="Abmelden">
                     <i class="ph-bold ph-sign-out"></i>
                 </button>
             </header>
+
+            <!-- In-Chat Search Bar -->
+            <div id="chat-search-bar" class="chat-search-bar" style="display: none;" role="search" aria-label="Im Chat suchen">
+                <div class="chat-search-input-wrap">
+                    <i class="ph-bold ph-magnifying-glass chat-search-icon" aria-hidden="true"></i>
+                    <input type="text" id="chat-search-input" class="chat-search-input" placeholder="Im Chat suchen..." autocomplete="off" spellcheck="false" aria-label="Suchbegriff">
+                </div>
+                <span id="chat-search-count" class="chat-search-count" aria-live="polite">0 / 0</span>
+                <div class="chat-search-actions">
+                    <button type="button" id="chat-search-prev-btn" class="icon-button chat-search-btn" title="Vorheriger (älterer) Treffer" aria-label="Vorheriger Treffer">
+                        <i class="ph-bold ph-caret-up"></i>
+                    </button>
+                    <button type="button" id="chat-search-next-btn" class="icon-button chat-search-btn" title="Nächster (neuerer) Treffer" aria-label="Nächster Treffer">
+                        <i class="ph-bold ph-caret-down"></i>
+                    </button>
+                    <button type="button" id="chat-search-close-btn" class="icon-button chat-search-btn" title="Suche schließen" aria-label="Suche schließen">
+                        <i class="ph-bold ph-x"></i>
+                    </button>
+                </div>
+            </div>
 
             <!-- Homescreen Shortcut Setup Banner -->
             <div id="shortcut-setup-banner" class="shortcut-setup-banner" style="display: none;" role="region" aria-label="Homescreen-Shortcut Einrichtung">
