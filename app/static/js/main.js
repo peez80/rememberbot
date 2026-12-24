@@ -8,6 +8,7 @@ import * as api from './api/client.js';
 import { readSSEStream } from './api/sse.js';
 import * as sidebarView from './components/sidebar_view.js';
 import * as chatView from './components/chat_view.js';
+import { initChatSearch } from './components/search_bar.js';
 import * as inputBar from './components/input_bar.js';
 import * as modals from './components/modals.js';
 
@@ -205,9 +206,15 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     };
 
+    const chatSearch = initChatSearch({
+        onRemoveQueued: (messageId, msgElement) => handleRemoveQueued(messageId, msgElement)
+    });
+
     // 401 Handler
     const handleAuthError = async () => {
         setCurrentSessionId(null);
+        chatSearch.reset();
+        chatSearch.setEnabled(false);
         if (chatContainer) chatContainer.innerHTML = '';
         const sessionList = document.getElementById("session-list");
         if (sessionList) sessionList.innerHTML = '';
@@ -428,6 +435,18 @@ document.addEventListener("DOMContentLoaded", () => {
             const idx = state.currentSessionHistory.findIndex(m => m.id === messageId);
             if (idx !== -1) {
                 state.currentSessionHistory.splice(idx, 1);
+                if (idx < state.currentRenderStartIndex) {
+                    state.currentRenderStartIndex = Math.max(0, state.currentRenderStartIndex - 1);
+                }
+                if (chatContainer) {
+                    chatContainer.querySelectorAll('.message[data-history-index]').forEach((el) => {
+                        const currentIdx = Number.parseInt(el.dataset.historyIndex, 10);
+                        if (!Number.isNaN(currentIdx) && currentIdx > idx) {
+                            el.dataset.historyIndex = String(currentIdx - 1);
+                        }
+                    });
+                }
+                chatSearch.reconcileAfterHistoryMutation({ removedIndex: idx });
             }
 
             const ensureActiveIndicator = () => {
@@ -466,7 +485,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (state.currentSessionHistory.length > 0) {
             state.currentRenderStartIndex = Math.max(0, state.currentSessionHistory.length - state.MESSAGE_BATCH_SIZE);
             const initialBatch = state.currentSessionHistory.slice(state.currentRenderStartIndex);
-            initialBatch.forEach(msg => {
+            initialBatch.forEach((msg, idx) => {
                 const msgFiles = msg.files || [];
                 const msgImages = (msg.images || msg.image_urls || []).length > 0 
                     ? (msg.images || msg.image_urls) 
@@ -482,7 +501,9 @@ document.addEventListener("DOMContentLoaded", () => {
                     msgFiles,
                     msg.id,
                     msg.status,
-                    handleRemoveQueued
+                    handleRemoveQueued,
+                    null,
+                    state.currentRenderStartIndex + idx
                 );
             });
             chatView.scrollToBottom(false);
@@ -501,6 +522,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
         if (state.shortcutErrorNotice) {
             chatView.appendErrorMessage(state.shortcutErrorNotice);
+        }
+        if (chatSearch.isOpen()) {
+            chatSearch.reconcileAfterHistoryMutation();
         }
         return true;
     };
@@ -521,6 +545,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
         const requestId = ++state.selectSessionCounter;
         setCurrentSessionId(sessionId);
+        if (isSwitchingSession) {
+            chatSearch.reset();
+        }
         if (contextWarning) contextWarning.style.display = "none";
         sidebarView.updateActiveSessionHighlight(sessionId);
 
@@ -529,6 +556,7 @@ document.addEventListener("DOMContentLoaded", () => {
         }
 
         if (systemPromptBtn) systemPromptBtn.disabled = false;
+        chatSearch.setEnabled(true);
 
         const session = state.lastSessions?.find(s => s.id === sessionId);
         updateHeaderSessionInfo(sessionId);
@@ -713,6 +741,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 if (res.ok) {
                     if (state.currentSessionId === session.id) {
                         setCurrentSessionId(null);
+                        chatSearch.reset();
+                        chatSearch.setEnabled(false);
                         if (chatContainer) chatContainer.innerHTML = '';
                     }
                     await loadSessions();
@@ -729,6 +759,7 @@ document.addEventListener("DOMContentLoaded", () => {
         try {
             const data = await api.createSession();
             setCurrentSessionId(data.id);
+            chatSearch.reset();
             await loadSessions();
         } catch (err) {
             console.error("Error creating session", err);
@@ -902,7 +933,9 @@ document.addEventListener("DOMContentLoaded", () => {
                 localNonImages,
                 clientMessageId,
                 isBusy ? "queued" : null,
-                handleRemoveQueued
+                handleRemoveQueued,
+                null,
+                baselineHistoryCount
             );
 
             state.currentSessionHistory.push({
@@ -914,6 +947,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 files: localNonImages,
                 timestamp: now
             });
+            chatSearch.reconcileAfterHistoryMutation();
 
             const formData = new FormData();
             formData.append("message", text);
@@ -945,6 +979,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 if (!response.ok) {
                     if (state.currentSessionHistory.length > baselineHistoryCount) {
                         state.currentSessionHistory.length = baselineHistoryCount;
+                        if (userMsgDiv) delete userMsgDiv.dataset.historyIndex;
+                        if (state.currentSessionId === submittedSessionId) {
+                            chatSearch.reconcileAfterHistoryMutation();
+                        }
                     }
                     chatView.removeTypingIndicator();
                     let errorMsg = "Fehler beim Senden der Nachricht.";
@@ -1026,10 +1064,14 @@ document.addEventListener("DOMContentLoaded", () => {
                         onDone: (event) => {
                             if (userMsgDiv && userMsgDiv._wasRemovedByUser) return;
                             if (state.currentSessionId === submittedSessionId) {
+                                const aiIdx = state.currentSessionHistory.length;
                                 if (!streamController) {
-                                    chatView.appendMessage(event.reply || accumulatedText, false, [], event.timestamp, false, true, false, [], null, null, null, userMsgDiv);
+                                    chatView.appendMessage(event.reply || accumulatedText, false, [], event.timestamp, false, true, false, [], null, null, null, userMsgDiv, aiIdx);
                                 } else {
                                     chatView.finalizeStreamingMessage(streamController, event.reply || accumulatedText);
+                                    if (streamController.aiMsgDiv) {
+                                        streamController.aiMsgDiv.dataset.historyIndex = String(aiIdx);
+                                    }
                                 }
                                 state.currentSessionHistory.push({
                                     text: event.reply || accumulatedText,
@@ -1037,6 +1079,7 @@ document.addEventListener("DOMContentLoaded", () => {
                                     images: [],
                                     timestamp: event.timestamp || new Date().toISOString()
                                 });
+                                chatSearch.reconcileAfterHistoryMutation();
                                 if (event.context_truncated && contextWarning) {
                                     contextWarning.style.display = "flex";
                                 }
@@ -1096,13 +1139,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
                     if (state.currentSessionId !== submittedSessionId) return;
 
-                    chatView.appendMessage(data.reply, false, [], data.timestamp, false, true, false, [], null, null, null, userMsgDiv);
+                    const aiIdx = state.currentSessionHistory.length;
+                    chatView.appendMessage(data.reply, false, [], data.timestamp, false, true, false, [], null, null, null, userMsgDiv, aiIdx);
                     state.currentSessionHistory.push({
                         text: data.reply,
                         is_user: false,
                         images: [],
                         timestamp: data.timestamp || new Date().toISOString()
                     });
+                    chatSearch.reconcileAfterHistoryMutation();
 
                     if (data.context_truncated && contextWarning) {
                         contextWarning.style.display = "flex";
@@ -1133,6 +1178,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 if (!recovered) {
                     if (state.currentSessionHistory.length > baselineHistoryCount) {
                         state.currentSessionHistory.length = baselineHistoryCount;
+                        if (userMsgDiv) delete userMsgDiv.dataset.historyIndex;
+                        if (state.currentSessionId === submittedSessionId) {
+                            chatSearch.reconcileAfterHistoryMutation();
+                        }
                     }
                     state.pendingRecoverySessionId = submittedSessionId;
                     chatView.removeTypingIndicator();
